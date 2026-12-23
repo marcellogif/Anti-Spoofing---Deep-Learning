@@ -1,8 +1,12 @@
 
 import cv2
+import av
 import streamlit as st
+import streamlit.components.v1 as components
 import torch
+
 from pathlib import Path
+from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
 
 from src.inference import load_checkpoint, predict
 from src.models import CLASS_NAMES
@@ -11,6 +15,12 @@ from src.models import CLASS_NAMES
 # =====================================================
 # CONFIGURATION
 # =====================================================
+
+st.set_page_config(
+    page_title="Face Anti-Spoofing",
+    page_icon="🔐",
+    layout="wide"
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -21,11 +31,7 @@ CHECKPOINT_PATH = (
 )
 
 MODEL_NAME = "EfficientNetB0"
-
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-CAMERA_INDEX = 0
-
 
 
 # =====================================================
@@ -57,47 +63,6 @@ def load_detection_model():
 
 
 # =====================================================
-# LAPTOP CAMERA
-# =====================================================
-
-class LaptopCamera:
-
-    def __init__(self, camera_index=0):
-
-        self.cap = cv2.VideoCapture(
-            camera_index,
-            cv2.CAP_DSHOW
-        )
-
-        if not self.cap.isOpened():
-            self.cap.release()
-            raise RuntimeError(
-                "Kamera laptop tidak dapat dibuka."
-            )
-
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-
-    def read(self):
-
-        if self.cap is None or not self.cap.isOpened():
-            return None
-
-        success, frame = self.cap.read()
-
-        if not success:
-            return None
-
-        return frame
-
-    def release(self):
-
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
-
-
-# =====================================================
 # DRAW PREDICTION
 # =====================================================
 
@@ -106,7 +71,8 @@ def draw_prediction(frame, result):
     display = frame.copy()
 
     label = result["label"]
-    confidence = result["confidence"]
+    confidence = float(result["confidence"]) * 100
+
     box = result["box"]
     face_detected = result["face_detected"]
 
@@ -133,12 +99,10 @@ def draw_prediction(frame, result):
 
         text = f"{label}: {confidence:.2f}%"
 
-        text_y = max(y - 10, 25)
-
         cv2.putText(
             display,
             text,
-            (x, text_y),
+            (x, max(y - 10, 25)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.7,
             color,
@@ -149,15 +113,15 @@ def draw_prediction(frame, result):
 
 
 # =====================================================
-# DISPLAY PREDICTION RESULT
+# DISPLAY PREDICTION
 # =====================================================
 
 def show_prediction(result):
 
-    st.subheader("Prediction Result")
-
     label = result["label"]
-    confidence = result["confidence"]
+    confidence = float(result["confidence"]) * 100
+
+    st.subheader("Prediction Result")
 
     if label == "Real":
         st.success(f"Prediction: {label}")
@@ -186,7 +150,7 @@ def show_prediction(result):
 
     for i, class_name in enumerate(CLASS_NAMES):
 
-        probability = float(result["probs"][i])
+        probability = float(result["probs"][i]) * 100
 
         st.write(
             f"{class_name}: {probability:.2f}%"
@@ -198,142 +162,166 @@ def show_prediction(result):
 
 
 # =====================================================
+# WEBRTC VIDEO PROCESSOR
+# =====================================================
+
+class FaceAntiSpoofProcessor(VideoProcessorBase):
+
+    def __init__(self, model):
+
+        self.model = model
+        self.latest_result = None
+
+    def recv(self, frame):
+
+        image = frame.to_ndarray(format="bgr24")
+
+        try:
+
+            with torch.inference_mode():
+
+                result = predict(
+                    model=self.model,
+                    image_bgr=image,
+                    model_name=MODEL_NAME,
+                    device=DEVICE
+                )
+
+            self.latest_result = result
+
+            display = draw_prediction(image, result)
+
+        except Exception:
+            display = image
+
+        return av.VideoFrame.from_ndarray(
+            display,
+            format="bgr24"
+        )
+
+
+# =====================================================
 # LIVE DETECTION
 # =====================================================
 
-@st.fragment(run_every=0.3)
-def live_detection():
+def live_detection(model):
 
-    camera = st.session_state.get("camera")
+    st.subheader("Live Detection")
 
-    if camera is None:
-        st.info("Klik Start Camera untuk memulai kamera.")
-        return
+    st.caption(
+        "Allow browser camera access to start face anti-spoofing detection."
+    )
 
-    frame = camera.read()
+    ctx = webrtc_streamer(
+        key="face-anti-spoofing",
+        video_processor_factory=lambda: FaceAntiSpoofProcessor(model),
+        media_stream_constraints={
+            "video": True,
+            "audio": False
+        },
+        rtc_configuration={
+            "iceServers": [
+                {"urls": ["stun:stun.l.google.com:19302"]}
+            ]
+        },
+        async_processing=True
+    )
 
-    if frame is None:
-        st.warning("Gagal membaca frame dari kamera.")
-        return
+    @st.fragment(run_every=0.5)
+    def prediction_panel():
 
-    try:
+        processor = ctx.video_processor
 
-        with torch.inference_mode():
-            result = predict(
-                model=st.session_state.model,
-                image_bgr=frame,
-                model_name=MODEL_NAME,
-                device=DEVICE
-            )
+        if processor is not None and processor.latest_result is not None:
 
-        display = draw_prediction(frame, result)
+            show_prediction(processor.latest_result)
 
-        col1, col2 = st.columns([3, 2])
+        elif ctx.state.playing:
+            st.info("Waiting for face detection...")
 
-        with col1:
-            st.image(
-                cv2.cvtColor(display, cv2.COLOR_BGR2RGB),
-                channels="RGB",
-                use_container_width=True
-            )
+        else:
+            st.info("Click START to activate your camera.")
 
-        with col2:
-            show_prediction(result)
-
-    except Exception as e:
-        st.error(f"Inference error: {e}")
+    prediction_panel()
 
 
 # =====================================================
 # TAKE PHOTO
 # =====================================================
 
-@st.fragment(run_every=0.3)
-def take_photo():
+def take_photo(model):
 
-    camera = st.session_state.get("camera")
+    st.subheader("Take Photo")
 
-    if camera is None:
-        st.info("Klik Start Camera untuk membuka kamera.")
-        return
+    st.caption(
+        "Take a photo using your device camera and run the prediction."
+    )
 
-    frame = camera.read()
+    photo = st.camera_input(
+        "Camera Preview",
+        key="face_photo_camera"
+    )
 
-    if frame is None:
-        st.warning("Gagal membaca frame dari kamera.")
-        return
+    if photo is not None:
 
-    col1, col2 = st.columns([3, 2])
+        image_bytes = photo.getvalue()
 
-    with col1:
-
-        st.subheader("Camera Preview")
-
-        st.image(
-            cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
-            channels="RGB",
-            use_container_width=True
+        image_array = cv2.imdecode(
+            __import__("numpy").frombuffer(
+                image_bytes,
+                dtype="uint8"
+            ),
+            cv2.IMREAD_COLOR
         )
 
-        if st.button(
-            "Take Photo",
-            type="primary",
-            use_container_width=True
-        ):
+        if image_array is None:
+            st.error("Unable to read captured image.")
 
-            captured_frame = frame.copy()
+        else:
 
             try:
 
                 with torch.inference_mode():
+
                     result = predict(
-                        model=st.session_state.model,
-                        image_bgr=captured_frame,
+                        model=model,
+                        image_bgr=image_array,
                         model_name=MODEL_NAME,
                         device=DEVICE
                     )
 
-                st.session_state.photo_frame = captured_frame
-                st.session_state.photo_result = result
+                display = draw_prediction(
+                    image_array,
+                    result
+                )
+
+                col1, col2 = st.columns([3, 2])
+
+                with col1:
+
+                    st.subheader("Captured Image")
+
+                    st.image(
+                        cv2.cvtColor(
+                            display,
+                            cv2.COLOR_BGR2RGB
+                        ),
+                        channels="RGB",
+                        use_container_width=True
+                    )
+
+                with col2:
+
+                    show_prediction(result)
 
             except Exception as e:
+
                 st.error(f"Prediction error: {e}")
 
-    with col2:
-
-        st.subheader("Prediction Result")
-
-        result = st.session_state.get("photo_result")
-        captured_frame = st.session_state.get("photo_frame")
-
-        if result is not None:
-
-            display = draw_prediction(
-                captured_frame,
-                result
-            )
-
-            st.image(
-                cv2.cvtColor(display, cv2.COLOR_BGR2RGB),
-                channels="RGB",
-                use_container_width=True
-            )
-
-            show_prediction(result)
-
-        else:
-            st.info("Tekan Take Photo untuk mengambil gambar dan melakukan prediksi.")
-
 
 # =====================================================
-# STREAMLIT INTERFACE
+# MAIN INTERFACE
 # =====================================================
-
-st.set_page_config(
-    page_title="Face Anti-Spoofing",
-    page_icon="🔐",
-    layout="wide"
-)
 
 st.title("Face Anti-Spoofing Detection")
 
@@ -341,27 +329,15 @@ st.caption(
     "Deep Learning-based Face Presentation Attack Detection"
 )
 
-# Initialize session state
-
-if "camera" not in st.session_state:
-    st.session_state.camera = None
-
-if "photo_result" not in st.session_state:
-    st.session_state.photo_result = None
-
-if "photo_frame" not in st.session_state:
-    st.session_state.photo_frame = None
-
-
 # Load model
 
 try:
 
-    if "model" not in st.session_state:
-        with st.spinner("Loading EfficientNetB0 model..."):
-            st.session_state.model = load_detection_model()
+    with st.spinner("Loading EfficientNetB0 model..."):
+        model = load_detection_model()
 
 except Exception as e:
+
     st.error(f"Model loading error: {e}")
     st.stop()
 
@@ -376,59 +352,13 @@ st.markdown(
 st.divider()
 
 
-# Select detection mode
+# Select mode
 
 mode = st.radio(
     "Select Detection Mode",
     ["Live Detection", "Take Photo"],
     horizontal=True
 )
-
-
-# Start and stop camera
-
-col1, col2 = st.columns(2)
-
-with col1:
-
-    if st.button(
-        "Start Camera",
-        type="primary",
-        use_container_width=True
-    ):
-
-        if st.session_state.camera is None:
-
-            try:
-                st.session_state.camera = LaptopCamera(
-                    CAMERA_INDEX
-                )
-
-                st.session_state.photo_result = None
-                st.session_state.photo_frame = None
-
-                st.success("Camera started.")
-
-            except Exception as e:
-                st.error(str(e))
-
-with col2:
-
-    if st.button(
-        "Stop Camera",
-        use_container_width=True
-    ):
-
-        if st.session_state.camera is not None:
-
-            st.session_state.camera.release()
-            st.session_state.camera = None
-
-        st.session_state.photo_result = None
-        st.session_state.photo_frame = None
-
-        st.success("Camera stopped.")
-
 
 st.divider()
 
@@ -437,12 +367,8 @@ st.divider()
 
 if mode == "Live Detection":
 
-    st.subheader("Live Detection")
-
-    live_detection()
+    live_detection(model)
 
 elif mode == "Take Photo":
 
-    st.subheader("Take Photo")
-
-    take_photo()
+    take_photo(model)

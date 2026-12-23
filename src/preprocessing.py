@@ -1,201 +1,315 @@
-"""
-Preprocessing pipeline - identical to the training notebook:
-
-    1. Face detection with OpenCV Haar Cascade
-       (frontalface_default, fallback to frontalface_alt2)
-    2. Histogram equalisation on the grayscale image before detection
-    3. Largest detected face is cropped with a 30 % margin
-    4. BGR -> RGB conversion
-    5. Resize to 224 x 224
-    6. Convert to float32 and normalise
-         - Custom CNN        : pixels scaled to [-1, 1]
-         - Transfer learning : ImageNet mean / std
-
-If no face is detected the whole frame is square-cropped and resized so the
-live demo keeps running (the result is flagged with ``face_detected=False``).
-"""
-
-from __future__ import annotations
 
 import cv2
 import numpy as np
 import torch
 
-IMG_SIZE = (224, 224)
-MARGIN = 0.30
-
-# Normalisation presets -------------------------------------------------------
-NORMALIZATION_STATS = {
-    # pixels in [0,1] -> (x - 0.5) / 0.5  ==  range [-1, 1]
-    "minus1_1": ((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-    # ImageNet statistics (torchvision pretrained backbones)
-    "imagenet": ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
-}
-
-# Display colours (BGR) per predicted class.
-LABEL_COLORS_BGR = {
-    "Real": (46, 204, 113),    # green
-    "Print": (231, 76, 60),    # red
-    "Replay": (243, 156, 18),  # orange
-}
-
-_CASCADES: tuple[cv2.CascadeClassifier, cv2.CascadeClassifier] | None = None
+from .models import IMG_SIZE
 
 
-# --------------------------------------------------------------------------- #
-# Haar cascades (loaded once, reused across reruns)
-# --------------------------------------------------------------------------- #
-def _get_cascades():
-    global _CASCADES
-    if _CASCADES is None:
-        default = cv2.CascadeClassifier(
-            cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        )
-        alt2 = cv2.CascadeClassifier(
-            cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
-        )
-        _CASCADES = (default, alt2)
-    return _CASCADES
+# =====================================================
+# FACE DETECTION CONFIGURATION
+# =====================================================
+
+CASCADE_FILES = [
+    "haarcascade_frontalface_default.xml",
+    "haarcascade_frontalface_alt2.xml"
+]
+
+cascades = [
+    cv2.CascadeClassifier(
+        cv2.data.haarcascades + filename
+    )
+    for filename in CASCADE_FILES
+]
+
+# Pastikan cascade berhasil dimuat
+for cascade in cascades:
+    if cascade.empty():
+        raise RuntimeError("Gagal memuat Haar Cascade.")
+
+clahe = cv2.createCLAHE(
+    clipLimit=2.0,
+    tileGridSize=(8, 8)
+)
 
 
-def detect_face(image_bgr: np.ndarray):
-    """Return the largest face box ``(x1, y1, x2, y2)`` or ``None``."""
-    if image_bgr is None or image_bgr.size == 0:
+# =====================================================
+# FACE DETECTION
+# =====================================================
+
+def detect_face(bgr):
+
+    if bgr is None or bgr.size == 0:
         return None
 
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    gray = cv2.equalizeHist(gray)
-
-    default, alt2 = _get_cascades()
-
-    faces = default.detectMultiScale(
-        gray, scaleFactor=1.05, minNeighbors=3, minSize=(30, 30)
+    gray = cv2.cvtColor(
+        bgr,
+        cv2.COLOR_BGR2GRAY
     )
 
-    if len(faces) == 0:
-        faces = alt2.detectMultiScale(
-            gray, scaleFactor=1.05, minNeighbors=3, minSize=(30, 30)
+    gray = clahe.apply(gray)
+
+    H, W = gray.shape
+
+    min_side = max(
+        50,
+        int(0.10 * min(H, W))
+    )
+
+    candidates = []
+
+    for cascade in cascades:
+
+        faces = cascade.detectMultiScale(
+            gray,
+            scaleFactor=1.1,
+            minNeighbors=6,
+            minSize=(min_side, min_side),
+            flags=cv2.CASCADE_SCALE_IMAGE
         )
 
-    if len(faces) == 0:
+        for face in faces:
+
+            x, y, w, h = map(int, face)
+
+            if w <= 0 or h <= 0:
+                continue
+
+            # Filter rasio wajah
+            ratio = w / float(h)
+
+            if not 0.60 <= ratio <= 1.30:
+                continue
+
+            # Filter ukuran minimum
+            if w < min_side or h < min_side:
+                continue
+
+            # Pastikan koordinat berada dalam frame
+            if x < 0 or y < 0:
+                continue
+
+            if x + w > W or y + h > H:
+                continue
+
+            candidates.append((x, y, w, h))
+
+    if not candidates:
         return None
 
-    x, y, w, h = max(faces, key=lambda face: face[2] * face[3])
+    # Pilih kandidat dengan area terbesar
+    best_face = max(
+        candidates,
+        key=lambda face: face[2] * face[3]
+    )
 
-    margin_x = int(w * MARGIN)
-    margin_y = int(h * MARGIN)
-
-    x1 = max(0, x - margin_x)
-    y1 = max(0, y - margin_y)
-    x2 = min(image_bgr.shape[1], x + w + margin_x)
-    y2 = min(image_bgr.shape[0], y + h + margin_y)
-
-    return int(x1), int(y1), int(x2), int(y2)
+    return best_face
 
 
-def _center_square(image: np.ndarray) -> np.ndarray:
-    h, w = image.shape[:2]
-    side = min(h, w)
-    y0 = (h - side) // 2
-    x0 = (w - side) // 2
-    return image[y0:y0 + side, x0:x0 + side]
+# =====================================================
+# FACE CROPPING
+# =====================================================
+
+def crop_square(img, box, margin_scale=1.6):
+
+    H, W = img.shape[:2]
+
+    x, y, w, h = box
+
+    cx = x + w / 2
+    cy = y + h / 2
+
+    side = int(
+        round(max(w, h) * margin_scale)
+    )
+
+    side = min(side, H, W)
+
+    x0 = int(round(cx - side / 2))
+    y0 = int(round(cy - side / 2))
+
+    x0 = min(max(x0, 0), W - side)
+    y0 = min(max(y0, 0), H - side)
+
+    return img[
+        y0:y0 + side,
+        x0:x0 + side
+    ]
 
 
-def detect_and_crop(image_bgr: np.ndarray, size=IMG_SIZE, margin=MARGIN):
-    """Run the training-time pipeline on a BGR frame.
+def center_square(img):
 
-    Returns ``(rgb_uint8, box_or_None, face_detected)`` where ``box`` is in the
-    coordinates of the original image (for drawing the bounding box).
-    """
-    if image_bgr is None or image_bgr.size == 0:
-        raise ValueError("Empty image passed to detect_and_crop().")
+    H, W = img.shape[:2]
 
-    box = detect_face(image_bgr)
-    face_detected = box is not None
+    side = min(H, W)
 
-    if face_detected:
-        x1, y1, x2, y2 = box
-        crop = image_bgr[y1:y2, x1:x2]
-        if crop.size == 0:
-            crop = image_bgr
-            box = None
-            face_detected = False
+    y0 = (H - side) // 2
+    x0 = (W - side) // 2
+
+    return img[
+        y0:y0 + side,
+        x0:x0 + side
+    ]
+
+
+# =====================================================
+# IMAGE PREPROCESSING
+# =====================================================
+
+def resize_face(crop):
+
+    interpolation = (
+        cv2.INTER_AREA
+        if crop.shape[0] > IMG_SIZE
+        else cv2.INTER_LINEAR
+    )
+
+    return cv2.resize(
+        crop,
+        (IMG_SIZE, IMG_SIZE),
+        interpolation=interpolation
+    )
+
+
+def preprocess_face(bgr):
+
+    box = detect_face(bgr)
+
+    detected = box is not None
+
+    if detected:
+        crop = crop_square(bgr, box)
     else:
-        # Fallback: keep the demo alive when detection fails.
-        crop = _center_square(image_bgr)
+        crop = center_square(bgr)
+
+    crop = resize_face(crop)
+
+    rgb = cv2.cvtColor(
+        crop,
+        cv2.COLOR_BGR2RGB
+    )
+
+    return rgb, detected
+
+
+def detect_and_crop(bgr):
+
+    box = detect_face(bgr)
+
+    detected = box is not None
+
+    if detected:
+
+        crop = crop_square(bgr, box)
+
+        box = tuple(
+            int(v) for v in box
+        )
+
+    else:
+
+        crop = center_square(bgr)
+
         box = None
 
-    rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
-    rgb = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
-    return rgb, box, face_detected
+    crop = resize_face(crop)
+
+    rgb = cv2.cvtColor(
+        crop,
+        cv2.COLOR_BGR2RGB
+    )
+
+    return rgb, box, detected
 
 
-def to_tensor(rgb: np.ndarray, normalization: str = "minus1_1") -> torch.Tensor:
-    """H x W x 3 uint8 RGB -> normalised 3 x 224 x 224 float tensor."""
-    if normalization not in NORMALIZATION_STATS:
+# =====================================================
+# TENSOR CONVERSION
+# =====================================================
+
+def to_tensor(rgb, normalization="imagenet"):
+
+    image = rgb.astype(
+        np.float32
+    ) / 255.0
+
+    tensor = torch.from_numpy(image)
+
+    tensor = tensor.permute(
+        2, 0, 1
+    ).contiguous()
+
+    if normalization == "imagenet":
+
+        mean = torch.tensor(
+            [0.485, 0.456, 0.406],
+            dtype=torch.float32
+        ).view(3, 1, 1)
+
+        std = torch.tensor(
+            [0.229, 0.224, 0.225],
+            dtype=torch.float32
+        ).view(3, 1, 1)
+
+        tensor = (tensor - mean) / std
+
+    elif normalization == "minus1_1":
+
+        tensor = tensor * 2.0 - 1.0
+
+    else:
+
         raise ValueError(
-            f"Unknown normalization '{normalization}'. "
-            f"Available: {', '.join(NORMALIZATION_STATS)}"
+            f"Unknown normalization: {normalization}"
         )
 
-    mean, std = NORMALIZATION_STATS[normalization]
-    x = rgb.astype(np.float32) / 255.0
-
-    mean_arr = np.array(mean, dtype=np.float32).reshape(1, 1, 3)
-    std_arr = np.array(std, dtype=np.float32).reshape(1, 1, 3)
-    x = (x - mean_arr) / std_arr
-
-    # HWC -> CHW, contiguous so torch does not need to copy it again.
-    return torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))
+    return tensor
 
 
-# --------------------------------------------------------------------------- #
-# Overlay drawing for the live demo
-# --------------------------------------------------------------------------- #
-def _put_tag(image, text, org, color, scale=0.65, thickness=2):
-    """Draw text with a filled background rectangle."""
-    (tw, th), baseline = cv2.getTextSize(
-        text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness
-    )
-    x, y = org
+# =====================================================
+# DRAW FACE BOUNDING BOX
+# =====================================================
+
+def draw_face_box(frame, box):
+
+    display = frame.copy()
+
+    if box is None:
+        return display
+
+    x, y, w, h = map(int, box)
+
     cv2.rectangle(
-        image,
-        (x - 4, y - th - 6),
-        (x + tw + 4, y + baseline + 4),
-        color,
-        -1,
-    )
-    cv2.putText(
-        image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale,
-        (255, 255, 255), thickness, cv2.LINE_AA,
+        display,
+        (x, y),
+        (x + w, y + h),
+        (0, 255, 0),
+        2
     )
 
+    return display
 
-def annotate_frame(
-    frame_bgr: np.ndarray,
-    box,
-    label: str,
-    confidence: float,
-    status: str | None = None,
-    face_detected: bool = True,
-) -> np.ndarray:
-    """Return a copy of the frame with bounding box, label and status text."""
-    vis = frame_bgr.copy()
-    color = LABEL_COLORS_BGR.get(label, (200, 200, 200))
 
-    if face_detected and box is not None:
-        x1, y1, x2, y2 = box
-        cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
-        _put_tag(vis, f"{label}: {confidence:.1%}", (max(4, x1), max(24, y1 - 8)), color)
-    else:
-        _put_tag(vis, f"{label}: {confidence:.1%}  (no face detected)", (8, 26), color)
+# =====================================================
+# DIFFERENCE HASH
+# =====================================================
 
-    if status:
-        status_color = {
-            "GRANTED": (46, 204, 113),
-            "DENIED": (231, 76, 60),
-            "UNCERTAIN": (243, 156, 18),
-        }.get(status.split(" ")[0].upper(), (90, 90, 90))
-        _put_tag(vis, status, (8, vis.shape[0] - 14), status_color, scale=0.75)
+def dhash_arr(rgb, n=8):
 
-    return vis
+    gray = cv2.cvtColor(
+        rgb,
+        cv2.COLOR_RGB2GRAY
+    )
+
+    gray = cv2.resize(
+        gray,
+        (n + 1, n),
+        interpolation=cv2.INTER_AREA
+    ).astype(np.int16)
+
+    bits = (
+        gray[:, 1:] > gray[:, :-1]
+    ).flatten()
+
+    return int(
+        np.packbits(bits).view(">u8")[0]
+    )

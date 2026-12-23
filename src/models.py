@@ -1,244 +1,178 @@
-"""
-Model zoo for the Face Anti-Spoofing comparison (COMP6826001).
-
-Four architectures are compared on the same 3-class problem:
-
-    Index 0 : Real          (genuine face)
-    Index 1 : Print attack  (photo printed on paper)
-    Index 2 : Replay attack (photo/video shown on a screen)
-
-- Custom CNN      : baseline, trained from scratch.
-- MobileNetV2     : transfer learning, tuned for edge/real-time inference.
-- ResNet18        : transfer learning with residual connections.
-- EfficientNetB0  : transfer learning with compound scaling.
-
-Every transfer-learning backbone is initialised with ImageNet weights and
-frozen during training; only the final classification head is updated
-(exactly as in the training notebook).
-"""
-
-from __future__ import annotations
 
 import torch
 import torch.nn as nn
 from torchvision import models
 
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-CLASS_NAMES = ["Real", "Print", "Replay"]
-CLASS_TO_INDEX = {name: index for index, name in enumerate(CLASS_NAMES)}
-NUM_CLASSES = len(CLASS_NAMES)
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+NUM_CLASSES = 3
 IMG_SIZE = 224
 
-# Order used throughout the UI / report tables.
-MODEL_ORDER = ["Custom CNN", "MobileNetV2", "ResNet18", "EfficientNetB0"]
+CLASS_NAMES = [
+    "Real",
+    "Print Spoof",
+    "Digital Screen Spoof"
+]
 
-# Normalisation MUST match the one used during training.
-#   minus1_1  -> pixels scaled to [-1, 1]  (Custom CNN, cf. proposal section 2)
-#   imagenet   -> ImageNet mean/std        (backbones pretrained on ImageNet)
+FIXED = {
+    "batch_size": 32,
+    "optimizer": "Adam",
+    "epochs": 10,
+    "dropout": 0.3
+}
+
+LR_PER_MODEL = {
+    "CustomCNN": 0.01,
+    "MobileNetV2": 0.001,
+    "EfficientNetB0": 0.0001,
+    "ResNet18": 0.00001
+}
+
+# EfficientNet-B0 menggunakan ImageNet normalization.
+# Mapping model lain dapat disesuaikan dengan transformasi training masing-masing.
 NORMALIZATION = {
-    "Custom CNN": "minus1_1",
+    "CustomCNN": "minus1_1",
     "MobileNetV2": "imagenet",
-    "ResNet18": "imagenet",
     "EfficientNetB0": "imagenet",
-}
-
-MODEL_DESCRIPTIONS = {
-    "Custom CNN": {
-        "role": "Baseline - trained from scratch",
-        "summary": (
-            "Four convolutional blocks (32 > 64 > 128 > 256 channels), each with "
-            "Conv2d, BatchNorm, ReLU and MaxPool, followed by global average "
-            "pooling, dropout (0.3) and a linear classifier."
-        ),
-        "strength": "Light-weight reference point; no pretrained weights required.",
-        "origin": "Custom architecture (this project)",
-    },
-    "MobileNetV2": {
-        "role": "Transfer learning - ImageNet",
-        "summary": (
-            "Depthwise-separable convolutions with inverted residuals and linear "
-            "bottlenecks. The backbone is frozen and the classifier head is "
-            "replaced for 3 classes."
-        ),
-        "strength": "Smallest and fastest - designed for real-time / on-device use.",
-        "origin": "Sandler et al., 2018 (torchvision)",
-    },
-    "ResNet18": {
-        "role": "Transfer learning - ImageNet",
-        "summary": (
-            "18-layer residual network with skip connections that ease gradient "
-            "flow. Backbone frozen, final fully-connected layer replaced."
-        ),
-        "strength": "Proven deep feature extractor; strong accuracy baseline.",
-        "origin": "He et al., 2016 (torchvision)",
-    },
-    "EfficientNetB0": {
-        "role": "Transfer learning - ImageNet",
-        "summary": (
-            "Compound-scaled network (depth, width and resolution scaled "
-            "uniformly) with squeeze-and-excitation blocks. Head replaced for "
-            "3 classes."
-        ),
-        "strength": "Usually the best accuracy/compute trade-off of the four.",
-        "origin": "Tan & Le, 2019 (torchvision)",
-    },
+    "ResNet18": "imagenet"
 }
 
 
-# --------------------------------------------------------------------------- #
-# Architectures
-# --------------------------------------------------------------------------- #
+# =====================================================
+# CUSTOM CNN
+# =====================================================
+
 class CustomCNN(nn.Module):
-    """Baseline CNN used as the performance reference (Skenario 1 notebook)."""
 
-    def __init__(self, num_classes: int = NUM_CLASSES, dropout: float = 0.3):
+    def __init__(self, num_classes=3, dropout=0.3):
         super().__init__()
+
+        def block(in_channels, out_channels):
+            return nn.Sequential(
+                nn.Conv2d(
+                    in_channels,
+                    out_channels,
+                    kernel_size=3,
+                    padding=1,
+                    bias=False
+                ),
+                nn.BatchNorm2d(out_channels),
+                nn.ReLU(inplace=True),
+                nn.MaxPool2d(2)
+            )
 
         self.features = nn.Sequential(
-            # Block 1
-            nn.Conv2d(3, 32, kernel_size=3, padding=1),
-            nn.BatchNorm2d(32),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),
-            # Block 2
-            nn.Conv2d(32, 64, kernel_size=3, padding=1),
-            nn.BatchNorm2d(64),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),
-            # Block 3
-            nn.Conv2d(64, 128, kernel_size=3, padding=1),
-            nn.BatchNorm2d(128),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),
-            # Block 4
-            nn.Conv2d(128, 256, kernel_size=3, padding=1),
-            nn.BatchNorm2d(256),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),
+            block(3, 32),
+            block(32, 64),
+            block(64, 128),
+            block(128, 256)
         )
 
-        self.pool = nn.AdaptiveAvgPool2d((1, 1))
-
-        self.classifier = nn.Sequential(
+        self.head = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
             nn.Flatten(),
             nn.Dropout(dropout),
-            nn.Linear(256, num_classes),
+            nn.Linear(256, num_classes)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.features(x)
-        x = self.pool(x)
-        return self.classifier(x)
+    def forward(self, x):
+        return self.head(self.features(x))
 
 
-class ResNet18Model(nn.Module):
-    """ResNet18 with a frozen backbone and a new 3-class head."""
+# =====================================================
+# MODEL BUILDER
+# =====================================================
 
-    def __init__(self, num_classes: int = NUM_CLASSES, dropout: float = 0.3,
-                 pretrained: bool = False):
-        super().__init__()
-        weights = "DEFAULT" if pretrained else None
-        self.model = models.resnet18(weights=weights)
+def build_model(
+    name,
+    dropout=0.3,
+    num_classes=3,
+    pretrained=False
+):
 
-        # Freeze backbone (mirrors the training notebook).
-        for param in self.model.parameters():
-            param.requires_grad = False
+    if name == "EfficientNetB0":
 
-        in_features = self.model.fc.in_features
-        self.model.fc = nn.Sequential(
+        weights = (
+            models.EfficientNet_B0_Weights.IMAGENET1K_V1
+            if pretrained else None
+        )
+
+        m = models.efficientnet_b0(weights=weights)
+
+        m.classifier = nn.Sequential(
             nn.Dropout(dropout),
-            nn.Linear(in_features, num_classes),
+            nn.Linear(
+                m.classifier[1].in_features,
+                num_classes
+            )
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.model(x)
+    elif name == "MobileNetV2":
 
+        weights = (
+            models.MobileNet_V2_Weights.IMAGENET1K_V1
+            if pretrained else None
+        )
 
-class MobileNetV2Model(nn.Module):
-    """MobileNetV2 with a frozen backbone and a new 3-class head."""
+        m = models.mobilenet_v2(weights=weights)
 
-    def __init__(self, num_classes: int = NUM_CLASSES, dropout: float = 0.3,
-                 pretrained: bool = False):
-        super().__init__()
-        weights = "DEFAULT" if pretrained else None
-        self.model = models.mobilenet_v2(weights=weights)
-
-        for param in self.model.parameters():
-            param.requires_grad = False
-
-        in_features = self.model.classifier[1].in_features
-        self.model.classifier = nn.Sequential(
+        m.classifier = nn.Sequential(
             nn.Dropout(dropout),
-            nn.Linear(in_features, num_classes),
+            nn.Linear(m.last_channel, num_classes)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.model(x)
+    elif name == "ResNet18":
 
+        weights = (
+            models.ResNet18_Weights.IMAGENET1K_V1
+            if pretrained else None
+        )
 
-class EfficientNetB0Model(nn.Module):
-    """EfficientNet-B0 with a frozen backbone and a new 3-class head."""
+        m = models.resnet18(weights=weights)
 
-    def __init__(self, num_classes: int = NUM_CLASSES, dropout: float = 0.3,
-                 pretrained: bool = False):
-        super().__init__()
-        weights = "DEFAULT" if pretrained else None
-        self.model = models.efficientnet_b0(weights=weights)
-
-        for param in self.model.parameters():
-            param.requires_grad = False
-
-        in_features = self.model.classifier[1].in_features
-        self.model.classifier = nn.Sequential(
+        m.fc = nn.Sequential(
             nn.Dropout(dropout),
-            nn.Linear(in_features, num_classes),
+            nn.Linear(m.fc.in_features, num_classes)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.model(x)
+    elif name == "CustomCNN":
+
+        m = CustomCNN(
+            num_classes=num_classes,
+            dropout=dropout
+        )
+
+    else:
+        raise ValueError(f"Unknown model: {name}")
+
+    return m
 
 
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
-def build_model(name: str, num_classes: int = NUM_CLASSES, dropout: float = 0.3,
-                pretrained: bool = False) -> nn.Module:
-    """Factory for the four compared architectures.
+# =====================================================
+# MODEL INFORMATION
+# =====================================================
 
-    ``pretrained=False`` by default so that the app never downloads ImageNet
-    weights: a trained checkpoint overwrites every weight anyway, and the
-    benchmark only measures architecture speed.
-    """
-    name = (name or "").strip()
+def count_parameters(model):
 
-    if name in ("Custom CNN", "CustomCNN", "CNN"):
-        return CustomCNN(num_classes=num_classes, dropout=dropout)
-    if name in ("ResNet18", "ResNet-18", "resnet18"):
-        return ResNet18Model(num_classes=num_classes, dropout=dropout,
-                             pretrained=pretrained)
-    if name in ("MobileNetV2", "MobileNet-V2", "mobilenet_v2"):
-        return MobileNetV2Model(num_classes=num_classes, dropout=dropout,
-                                pretrained=pretrained)
-    if name in ("EfficientNetB0", "EfficientNet-B0", "efficientnet_b0"):
-        return EfficientNetB0Model(num_classes=num_classes, dropout=dropout,
-                                   pretrained=pretrained)
-
-    raise ValueError(
-        f"Unknown model '{name}'. Choose one of: {', '.join(MODEL_ORDER)}"
-    )
-
-
-def count_parameters(model: nn.Module, trainable_only: bool = False) -> int:
-    """Total (or trainable) parameter count."""
     return sum(
         p.numel()
         for p in model.parameters()
-        if (p.requires_grad or not trainable_only)
     )
 
 
-def model_size_mb(model: nn.Module) -> float:
-    """Approximate float32 checkpoint size in megabytes."""
-    return count_parameters(model) * 4.0 / (1024 ** 2)
+def model_size_mb(model):
+
+    total_bytes = sum(
+        p.numel() * p.element_size()
+        for p in model.parameters()
+    )
+
+    total_bytes += sum(
+        b.numel() * b.element_size()
+        for b in model.buffers()
+    )
+
+    return total_bytes / (1024 ** 2)

@@ -1,251 +1,351 @@
-"""
-Checkpoint discovery/loading, single-image prediction and efficiency
-benchmarking helpers for the Face Anti-Spoofing Streamlit app.
-"""
-
-from __future__ import annotations
 
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from .models import (
     CLASS_NAMES,
-    NORMALIZATION,
     build_model,
+    NORMALIZATION,
     count_parameters,
     model_size_mb,
 )
-from .preprocessing import detect_and_crop, to_tensor
 
-DEFAULT_CHECKPOINTS_DIR = Path(__file__).resolve().parent.parent / "checkpoints"
-
-# Substrings used to match checkpoint file names to architectures.
-_FILE_PATTERNS = {
-    "Custom CNN": ("customcnn", "baselinecnn", "cnnmodel"),
-    "MobileNetV2": ("mobilenetv2", "mobilenet"),
-    "ResNet18": ("resnet18",),
-    "EfficientNetB0": ("efficientnetb0", "efficientnet"),
-}
+from .preprocessing import (
+    detect_and_crop,
+    to_tensor,
+)
 
 
-def _normalise_key(text: str) -> str:
-    return "".join(ch for ch in text.lower() if ch.isalnum())
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+DEFAULT_MODEL = "EfficientNetB0"
+DEFAULT_DROPOUT = 0.3
+NUM_CLASSES = 3
 
 
-# --------------------------------------------------------------------------- #
-# Checkpoints
-# --------------------------------------------------------------------------- #
-def find_checkpoints(directory=None) -> dict[str, Path]:
-    """Map every known architecture to a ``.pth/.pt/.ckpt`` file if present."""
-    folder = Path(directory) if directory else DEFAULT_CHECKPOINTS_DIR
-    found: dict[str, Path] = {}
+# =====================================================
+# CHECKPOINT UTILITIES
+# =====================================================
 
-    if not folder.exists():
-        return found
+def find_checkpoints(checkpoint_dir):
 
-    files = sorted(
-        [*folder.glob("*.pth"), *folder.glob("*.pt"), *folder.glob("*.ckpt")],
-        key=lambda p: p.name.lower(),
-    )
+    checkpoint_dir = Path(checkpoint_dir)
 
-    for model_name, patterns in _FILE_PATTERNS.items():
-        for path in files:
-            stem = _normalise_key(path.stem)
-            if any(pattern in stem for pattern in patterns):
-                found[model_name] = path
-                break
+    if not checkpoint_dir.exists():
+        return {}
 
-    return found
+    checkpoints = {}
+
+    for path in checkpoint_dir.glob("*.pth"):
+
+        name = path.stem.replace("_best", "")
+
+        checkpoints[name] = path
+
+    return checkpoints
 
 
-def _torch_load(path, map_location="cpu"):
-    try:
-        return torch.load(path, map_location=map_location, weights_only=True)
-    except TypeError:
-        # Older PyTorch without the ``weights_only`` argument.
-        return torch.load(path, map_location=map_location)
-    except Exception:
-        # Checkpoint contains non-tensor objects -> allow full unpickling.
-        return torch.load(path, map_location=map_location, weights_only=False)
+def extract_state_dict(checkpoint):
+
+    if not isinstance(checkpoint, dict):
+        raise TypeError("Invalid checkpoint format.")
+
+    possible_keys = [
+        "model_state_dict",
+        "state_dict",
+        "model",
+        "weights",
+    ]
+
+    for key in possible_keys:
+
+        if key in checkpoint:
+            return checkpoint[key]
+
+    return checkpoint
 
 
-def _unwrap_state_dict(raw):
-    if not isinstance(raw, dict):
-        return raw
-    for key in ("state_dict", "model_state_dict", "model", "weights"):
-        value = raw.get(key)
-        if isinstance(value, dict):
-            return value
-    return raw
-
+# =====================================================
+# LOAD CHECKPOINT
+# =====================================================
 
 def load_checkpoint(
-    model_name: str,
+    model_name,
     checkpoint_path,
-    device: str = "cpu",
-    dropout: float = 0.3,
-    num_classes: int = 3,
+    device="cpu",
+    dropout=DEFAULT_DROPOUT,
+    num_classes=NUM_CLASSES,
 ):
-    """Build an architecture and load a checkpoint as robustly as possible.
 
-    Handles raw state dicts, ``{"state_dict": ...}`` wrappers, DataParallel
-    ``module.`` prefixes and torchvision wrappers saved with or without the
-    outer ``model.`` prefix.  Keys whose name/shape do not match are skipped
-    and reported instead of crashing the app.
+    checkpoint_path = Path(checkpoint_path)
 
-    Returns ``(model, report)`` with the model already on ``device`` in
-    eval mode.
-    """
-    model = build_model(model_name, num_classes=num_classes, dropout=dropout,
-                        pretrained=False)
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(
+            f"Checkpoint not found: {checkpoint_path}"
+        )
 
-    raw = _torch_load(str(checkpoint_path), map_location="cpu")
-    state = _unwrap_state_dict(raw)
+    device = torch.device(device)
 
-    cleaned = {}
-    for key, value in state.items():
-        if not torch.is_tensor(value):
-            continue
-        if key.startswith("module."):
-            key = key[len("module."):]
-        cleaned[key] = value
-
-    if not cleaned:
-        raise ValueError(f"No tensor entries found in {checkpoint_path}")
-
-    model_sd = model.state_dict()
-    target_keys = set(model_sd)
-
-    candidates = {
-        "as_is": cleaned,
-        "add_model_prefix": {
-            key if key.startswith("model.") else f"model.{key}": value
-            for key, value in cleaned.items()
-        },
-        "strip_model_prefix": {
-            key[len("model."):] if key.startswith("model.") else key: value
-            for key, value in cleaned.items()
-        },
-    }
-
-    strategy, best = max(
-        candidates.items(),
-        key=lambda item: len(target_keys & set(item[1])),
+    model = build_model(
+        model_name,
+        pretrained=False,
+        dropout=dropout,
+        num_classes=num_classes,
     )
 
-    adapted, skipped = {}, []
-    for key, value in best.items():
-        if key in model_sd and tuple(model_sd[key].shape) == tuple(value.shape):
-            adapted[key] = value
-        else:
-            skipped.append(key)
+    checkpoint = torch.load(
+        checkpoint_path,
+        map_location="cpu",
+        weights_only=True,
+    )
 
-    missing = [key for key in model_sd if key not in adapted]
+    state_dict = extract_state_dict(checkpoint)
 
-    model.load_state_dict(adapted, strict=False)
+    # Remove DataParallel prefix if present.
+    cleaned_state_dict = {}
+
+    for key, value in state_dict.items():
+
+        if key.startswith("module."):
+            key = key.replace("module.", "", 1)
+
+        cleaned_state_dict[key] = value
+
+    # Strict loading to ensure full compatibility.
+    model.load_state_dict(
+        cleaned_state_dict,
+        strict=True,
+    )
+
     model.to(device)
     model.eval()
 
+    total_params = count_parameters(model)
+
     report = {
         "checkpoint": str(checkpoint_path),
-        "strategy": strategy,
-        "matched": len(adapted),
-        "total": len(model_sd),
-        "missing": missing,
-        "skipped": skipped,
-        "complete": not missing and not skipped,
+        "complete": True,
+        "parameters": total_params,
+        "size_mb": model_size_mb(model),
     }
+
     return model, report
 
 
-# --------------------------------------------------------------------------- #
-# Prediction
-# --------------------------------------------------------------------------- #
-def _sync(device) -> None:
-    if str(device).startswith("cuda") and torch.cuda.is_available():
+# =====================================================
+# FACE ANTI-SPOOFING PREDICTION
+# =====================================================
+
+def predict(
+    model,
+    image_bgr,
+    model_name=DEFAULT_MODEL,
+    device="cpu",
+):
+
+    if image_bgr is None:
+        raise ValueError("Input image is empty.")
+
+    device = torch.device(device)
+
+    # -------------------------------------------------
+    # 1. FACE DETECTION AND CROPPING
+    # -------------------------------------------------
+
+    rgb, box, face_detected = detect_and_crop(
+        image_bgr
+    )
+
+    # -------------------------------------------------
+    # 2. RETURN IF FACE NOT DETECTED
+    # -------------------------------------------------
+
+    if not face_detected:
+
+        return {
+            "label": "No Face Detected",
+            "index": None,
+            "confidence": 0.0,
+            "probs": np.zeros(
+                len(CLASS_NAMES),
+                dtype=np.float32
+            ),
+            "infer_ms": 0.0,
+            "box": None,
+            "face_detected": False,
+        }
+
+    # -------------------------------------------------
+    # 3. IMAGE TO TENSOR
+    # -------------------------------------------------
+
+    normalization = NORMALIZATION[model_name]
+
+    input_tensor = to_tensor(
+        rgb,
+        normalization=normalization,
+    )
+
+    input_tensor = input_tensor.unsqueeze(0)
+
+    input_tensor = input_tensor.to(device)
+
+    # -------------------------------------------------
+    # 4. MODEL INFERENCE
+    # -------------------------------------------------
+
+    if device.type == "cuda":
         torch.cuda.synchronize()
 
+    start_time = time.perf_counter()
 
-def predict(model, image_bgr, model_name: str, device="cpu", normalization=None):
-    """Run the full inference pipeline on a BGR frame.
+    with torch.inference_mode():
 
-    Returns a dict with the predicted label, per-class probabilities, pure
-    network latency (ms), the face bounding box and the cropped face.
-    """
-    norm = normalization or NORMALIZATION.get(model_name, "minus1_1")
+        logits = model(input_tensor)
 
-    rgb, box, face_detected = detect_and_crop(image_bgr)
-    tensor = to_tensor(rgb, norm).unsqueeze(0).to(device)
+        probabilities = torch.softmax(
+            logits,
+            dim=1
+        )
 
-    _sync(device)
-    start = time.perf_counter()
-    with torch.no_grad():
-        logits = model(tensor)
-        _sync(device)
-    infer_ms = (time.perf_counter() - start) * 1000.0
+        confidence, predicted_index = torch.max(
+            probabilities,
+            dim=1
+        )
 
-    probs = F.softmax(logits, dim=1)[0].detach().cpu().numpy()
-    index = int(np.argmax(probs))
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    infer_ms = (
+        time.perf_counter() - start_time
+    ) * 1000
+
+    # -------------------------------------------------
+    # 5. CONVERT OUTPUT
+    # -------------------------------------------------
+
+    predicted_index = int(
+        predicted_index.item()
+    )
+
+    confidence = float(
+        confidence.item()
+    )
+
+    probs = (
+        probabilities[0]
+        .detach()
+        .cpu()
+        .numpy()
+        .astype(np.float32)
+    )
+
+    label = CLASS_NAMES[predicted_index]
+
+    # -------------------------------------------------
+    # 6. RETURN RESULT
+    # -------------------------------------------------
 
     return {
-        "label": CLASS_NAMES[index],
-        "index": index,
-        "confidence": float(probs[index]),
-        "probs": [float(p) for p in probs],
+        "label": label,
+        "index": predicted_index,
+        "confidence": confidence,
+        "probs": probs,
         "infer_ms": infer_ms,
         "box": box,
-        "face_detected": face_detected,
-        "face_rgb": rgb,
+        "face_detected": True,
     }
 
 
-def decision_for(label: str, confidence: float, threshold: float) -> str:
-    """Map a prediction to the access decision shown in the demo."""
+# =====================================================
+# DECISION HELPER
+# =====================================================
+
+def decision_for(
+    label,
+    confidence,
+    threshold=0.70
+):
+
     if confidence < threshold:
-        return "UNCERTAIN - low confidence"
+        return "UNCERTAIN"
+
     if label == "Real":
-        return "GRANTED - genuine face"
-    if label == "Print":
-        return "DENIED - print attack"
-    return "DENIED - replay attack"
+        return "GRANTED"
+
+    return "DENIED"
 
 
-# --------------------------------------------------------------------------- #
-# Efficiency benchmark
-# --------------------------------------------------------------------------- #
-def benchmark(model, device="cpu", runs: int = 20, warmup: int = 5) -> dict:
-    """Measure pure forward-pass latency/FPS of an architecture.
+# =====================================================
+# MODEL INFORMATION
+# =====================================================
 
-    Weights are irrelevant to the cost of a forward pass, so the benchmark can
-    run on randomly initialised models (no checkpoint required).
-    """
-    model.eval()
-    x = torch.randn(1, 3, 224, 224, device=device)
-
-    with torch.no_grad():
-        for _ in range(max(0, warmup)):
-            model(x)
-        _sync(device)
-
-        times = []
-        for _ in range(max(1, runs)):
-            start = time.perf_counter()
-            model(x)
-            _sync(device)
-            times.append((time.perf_counter() - start) * 1000.0)
-
-    latency = float(np.mean(times))
-    deviation = float(np.std(times))
+def get_model_info(model):
 
     return {
-        "params": count_parameters(model),
-        "size_mb": round(model_size_mb(model), 2),
-        "latency_ms": round(latency, 2),
-        "latency_std_ms": round(deviation, 2),
-        "fps": round(1000.0 / latency, 1) if latency > 0 else 0.0,
-        "device": str(device),
+        "parameters": count_parameters(model),
+        "size_mb": round(
+            model_size_mb(model),
+            2
+        ),
+    }
+
+
+# =====================================================
+# BENCHMARK
+# =====================================================
+
+def benchmark(
+    model,
+    image_bgr,
+    model_name=DEFAULT_MODEL,
+    device="cpu",
+    warmup=3,
+    iterations=10,
+):
+
+    for _ in range(warmup):
+
+        predict(
+            model,
+            image_bgr,
+            model_name=model_name,
+            device=device,
+        )
+
+    times = []
+
+    for _ in range(iterations):
+
+        result = predict(
+            model,
+            image_bgr,
+            model_name=model_name,
+            device=device,
+        )
+
+        if result["face_detected"]:
+            times.append(result["infer_ms"])
+
+    if not times:
+
+        return {
+            "average_ms": 0.0,
+            "fps": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+        }
+
+    avg_ms = float(np.mean(times))
+
+    return {
+        "average_ms": avg_ms,
+        "fps": 1000.0 / avg_ms if avg_ms > 0 else 0,
+        "min_ms": float(np.min(times)),
+        "max_ms": float(np.max(times)),
     }

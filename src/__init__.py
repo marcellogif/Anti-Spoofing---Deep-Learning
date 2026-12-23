@@ -1,1 +1,9 @@
-"""Face Anti-Spoofing package (COMP6826001 - Deep Learning)."""
+
+"""
+Face Anti-Spoofing package.
+
+Modules:
+- models.py
+- preprocessing.py
+- inference.py
+"""

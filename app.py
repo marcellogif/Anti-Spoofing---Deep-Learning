@@ -4,7 +4,7 @@ import av
 import streamlit as st
 import streamlit.components.v1 as components
 import torch
-
+import numpy as np
 from pathlib import Path
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
 
@@ -20,6 +20,26 @@ st.set_page_config(
     page_title="Face Anti-Spoofing",
     page_icon="🔐",
     layout="wide"
+)
+
+st.markdown(
+    """
+    <style>
+
+    /* Detection mode options */
+    div[data-testid="stRadio"] label[data-baseweb="radio"] {
+        font-size: 1.15rem !important;
+        font-weight: 600 !important;
+    }
+
+    div[data-testid="stRadio"] label[data-baseweb="radio"] p {
+        font-size: 1.15rem !important;
+        font-weight: 600 !important;
+    }
+
+    </style>
+    """,
+    unsafe_allow_html=True
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -300,72 +320,119 @@ def live_detection(model):
 
 def take_photo(model):
 
-    st.subheader("Take Photo")
-
-    st.caption(
-        "Take a photo using your device camera and run the prediction."
+    col_photo, col_prediction = st.columns(
+        [1, 1],
+        gap="large"
     )
 
-    photo = st.camera_input(
-        "Camera Preview",
-        key="face_photo_camera"
-    )
+    # ================================================
+    # LEFT: CAMERA AND CAPTURED PHOTO
+    # ================================================
 
-    if photo is not None:
+    with col_photo:
 
-        image_bytes = photo.getvalue()
+        st.subheader("Camera")
 
-        image_array = cv2.imdecode(
-            __import__("numpy").frombuffer(
-                image_bytes,
-                dtype="uint8"
-            ),
-            cv2.IMREAD_COLOR
+        photo = st.camera_input(
+            "Take a photo using your device camera",
+            key="face_photo_camera"
         )
 
-        if image_array is None:
-            st.error("Unable to read captured image.")
+        if photo is not None:
+
+            photo_bytes = photo.getvalue()
+
+            # Avoid running inference repeatedly on the same photo
+            if st.session_state.get("photo_bytes") != photo_bytes:
+
+                image_array = cv2.imdecode(
+                    np.frombuffer(
+                        photo_bytes,
+                        dtype=np.uint8
+                    ),
+                    cv2.IMREAD_COLOR
+                )
+
+                if image_array is not None:
+
+                    try:
+
+                        with torch.inference_mode():
+
+                            result = predict(
+                                model=model,
+                                image_bgr=image_array,
+                                model_name=MODEL_NAME,
+                                device=DEVICE
+                            )
+
+                        display = draw_prediction(
+                            image_array,
+                            result
+                        )
+
+                        st.session_state.photo_bytes = photo_bytes
+                        st.session_state.photo_frame = display
+                        st.session_state.photo_result = result
+                        st.session_state.photo_error = None
+
+                    except Exception as e:
+
+                        st.session_state.photo_error = str(e)
+
+                else:
+
+                    st.session_state.photo_error = (
+                        "Unable to read captured image."
+                    )
+
+            # Display annotated photo
+            captured_image = st.session_state.get(
+                "photo_frame"
+            )
+
+            if captured_image is not None:
+
+                st.markdown("**Captured Image**")
+
+                st.image(
+                    cv2.cvtColor(
+                        captured_image,
+                        cv2.COLOR_BGR2RGB
+                    ),
+                    channels="RGB",
+                    use_container_width=True
+                )
+
+    # ================================================
+    # RIGHT: PREDICTION RESULT
+    # ================================================
+
+    with col_prediction:
+
+        st.subheader("Prediction Result")
+
+        photo_error = st.session_state.get("photo_error")
+
+        if photo_error:
+
+            st.error(f"Prediction error: {photo_error}")
 
         else:
 
-            try:
+            result = st.session_state.get(
+                "photo_result"
+            )
 
-                with torch.inference_mode():
+            if result is not None:
 
-                    result = predict(
-                        model=model,
-                        image_bgr=image_array,
-                        model_name=MODEL_NAME,
-                        device=DEVICE
-                    )
+                show_prediction(result)
 
-                display = draw_prediction(
-                    image_array,
-                    result
+            else:
+
+                st.info(
+                    "Take a photo to see the prediction result."
                 )
-
-                col1, col2 = st.columns([3, 2])
-
-                with col1:
-
-                    st.subheader("Captured Image")
-
-                    st.image(
-                        cv2.cvtColor(
-                            display,
-                            cv2.COLOR_BGR2RGB
-                        ),
-                        channels="RGB",
-                        use_container_width=True
-                    )
-
-                with col2:
-
-                    show_prediction(result)
-
-            except Exception as e:
-
-                st.error(f"Prediction error: {e}")
 
 
 # =====================================================
@@ -403,10 +470,13 @@ st.divider()
 
 # Select mode
 
+st.markdown("### Select Detection Mode")
+
 mode = st.radio(
-    "Select Detection Mode",
+    "Detection Mode",
     ["Live Detection", "Take Photo"],
-    horizontal=True
+    horizontal=True,
+    label_visibility="collapsed"
 )
 
 st.divider()

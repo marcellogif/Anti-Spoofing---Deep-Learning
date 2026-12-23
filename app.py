@@ -298,11 +298,28 @@ def live_detection(model):
 
             media_stream_constraints={
                 "video": {
-                    "width": {"ideal": 640},
-                    "height": {"ideal": 480},
-                    "frameRate": {"ideal": 15, "max": 20}
+                    "width": {
+                        "ideal": 1280,
+                        "max": 1920
+                    },
+                    "height": {
+                        "ideal": 720,
+                        "max": 1080
+                    },
+                    "frameRate": {
+                        "ideal": 24,
+                        "max": 30
+                    }
                 },
                 "audio": False
+            },
+
+            video_html_attrs={
+                "style": {
+                    "width": "100%",
+                    "height": "auto"
+                },
+                "controls": False
             },
 
             rtc_configuration={
@@ -352,6 +369,11 @@ def live_detection(model):
 # TAKE PHOTO
 # =====================================================
 
+
+# =====================================================
+# TAKE PHOTO
+# =====================================================
+
 def take_photo(model):
 
     col_photo, col_prediction = st.columns(
@@ -360,83 +382,96 @@ def take_photo(model):
     )
 
     # ================================================
-    # LEFT: CAMERA AND CAPTURED PHOTO
+    # LEFT: CAMERA / CAPTURED IMAGE
     # ================================================
 
     with col_photo:
 
         st.subheader("Camera")
 
-        photo = st.camera_input(
-            "Take a photo using your device camera",
-            key="face_photo_camera"
+        captured_frame = st.session_state.get(
+            "photo_frame"
         )
 
-        if photo is not None:
+        # Show camera only before taking a photo
+        if captured_frame is None:
 
-            photo_bytes = photo.getvalue()
+            photo = st.camera_input(
+                "Take a photo using your device camera",
+                key="face_photo_camera",
+                resolution="1080p"
+            )
 
-            # Avoid running inference repeatedly on the same photo
-            if st.session_state.get("photo_bytes") != photo_bytes:
+            if photo is not None:
 
                 image_array = cv2.imdecode(
                     np.frombuffer(
-                        photo_bytes,
+                        photo.getvalue(),
                         dtype=np.uint8
                     ),
                     cv2.IMREAD_COLOR
                 )
 
-                if image_array is not None:
-
-                    try:
-
-                        with torch.inference_mode():
-
-                            result = predict(
-                                model=model,
-                                image_bgr=image_array,
-                                model_name=MODEL_NAME,
-                                device=DEVICE
-                            )
-
-                        display = draw_prediction(
-                            image_array,
-                            result
-                        )
-
-                        st.session_state.photo_bytes = photo_bytes
-                        st.session_state.photo_frame = display
-                        st.session_state.photo_result = result
-                        st.session_state.photo_error = None
-
-                    except Exception as e:
-
-                        st.session_state.photo_error = str(e)
-
-                else:
+                if image_array is None:
 
                     st.session_state.photo_error = (
                         "Unable to read captured image."
                     )
 
-            # Display annotated photo
-            captured_image = st.session_state.get(
-                "photo_frame"
+                    st.rerun()
+
+                try:
+
+                    with torch.inference_mode():
+
+                        result = predict(
+                            model=model,
+                            image_bgr=image_array,
+                            model_name=MODEL_NAME,
+                            device=DEVICE
+                        )
+
+                    display = draw_prediction(
+                        image_array,
+                        result
+                    )
+
+                    st.session_state.photo_frame = display
+                    st.session_state.photo_result = result
+                    st.session_state.photo_error = None
+
+                except Exception as e:
+
+                    # Keep original photo available
+                    st.session_state.photo_frame = image_array
+                    st.session_state.photo_result = None
+                    st.session_state.photo_error = str(e)
+
+                # Hide camera widget and show captured image
+                st.rerun()
+
+        else:
+
+            # Display captured image only once
+            st.image(
+                cv2.cvtColor(
+                    captured_frame,
+                    cv2.COLOR_BGR2RGB
+                ),
+                channels="RGB",
+                use_container_width=True
             )
 
-            if captured_image is not None:
+            if st.button(
+                "Retake Photo",
+                use_container_width=True
+            ):
 
-                st.markdown("**Captured Image**")
+                st.session_state.pop("photo_frame", None)
+                st.session_state.pop("photo_result", None)
+                st.session_state.pop("photo_error", None)
 
-                st.image(
-                    cv2.cvtColor(
-                        captured_image,
-                        cv2.COLOR_BGR2RGB
-                    ),
-                    channels="RGB",
-                    use_container_width=True
-                )
+                st.rerun()
 
     # ================================================
     # RIGHT: PREDICTION RESULT
@@ -446,27 +481,30 @@ def take_photo(model):
 
         st.subheader("Prediction Result")
 
-        photo_error = st.session_state.get("photo_error")
+        result = st.session_state.get(
+            "photo_result"
+        )
 
-        if photo_error:
+        photo_error = st.session_state.get(
+            "photo_error"
+        )
 
-            st.error(f"Prediction error: {photo_error}")
+        if result is not None:
+
+            show_prediction(result)
+
+        elif photo_error is not None:
+
+            st.error(
+                f"Prediction error: {photo_error}"
+            )
 
         else:
 
-            result = st.session_state.get(
-                "photo_result"
+            st.info(
+                "Take a photo to see the prediction result."
             )
 
-            if result is not None:
-
-                show_prediction(result)
-
-            else:
-
-                st.info(
-                    "Take a photo to see the prediction result."
-                )
 
 
 # =====================================================

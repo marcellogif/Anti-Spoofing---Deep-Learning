@@ -53,6 +53,40 @@ CHECKPOINT_PATH = (
 MODEL_NAME = "EfficientNetB0"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
+# =====================================================
+# METERED TURN CONFIGURATION
+# =====================================================
+
+def get_metered_ice_servers():
+
+    username = st.secrets["METERED_TURN_USERNAME"]
+    credential = st.secrets["METERED_TURN_CREDENTIAL"]
+
+    return [
+        {
+            "urls": "stun:stun.relay.metered.ca:80"
+        },
+        {
+            "urls": "turn:global.relay.metered.ca:80",
+            "username": username,
+            "credential": credential
+        },
+        {
+            "urls": "turn:global.relay.metered.ca:80?transport=tcp",
+            "username": username,
+            "credential": credential
+        },
+        {
+            "urls": "turn:global.relay.metered.ca:443",
+            "username": username,
+            "credential": credential
+        },
+        {
+            "urls": "turns:global.relay.metered.ca:443?transport=tcp",
+            "username": username,
+            "credential": credential
+        }
+    ]
 
 # =====================================================
 # LOAD MODEL
@@ -272,7 +306,7 @@ def live_detection(model):
             },
 
             rtc_configuration={
-                "iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]
+                "iceServers": get_metered_ice_servers()
             },
 
             async_processing=True

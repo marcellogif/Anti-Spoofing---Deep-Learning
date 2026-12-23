@@ -1,4 +1,4 @@
-
+import time
 import cv2
 import av
 import streamlit as st
@@ -171,31 +171,47 @@ class FaceAntiSpoofProcessor(VideoProcessorBase):
 
         self.model = model
         self.latest_result = None
+        self.latest_error = None
+        self.last_infer_time = 0.0
 
     def recv(self, frame):
 
         image = frame.to_ndarray(format="bgr24")
 
-        try:
+        current_time = time.monotonic()
 
-            with torch.inference_mode():
+        # Limit inference frequency to reduce server workload
+        if current_time - self.last_infer_time >= 0.2:
 
-                result = predict(
-                    model=self.model,
-                    image_bgr=image,
-                    model_name=MODEL_NAME,
-                    device=DEVICE
-                )
+            self.last_infer_time = current_time
 
-            self.latest_result = result
+            try:
 
-            display = draw_prediction(image, result)
+                with torch.inference_mode():
 
-        except Exception:
-            display = image
+                    result = predict(
+                        model=self.model,
+                        image_bgr=image,
+                        model_name=MODEL_NAME,
+                        device=DEVICE
+                    )
+
+                self.latest_result = result
+                self.latest_error = None
+
+            except Exception as e:
+
+                self.latest_error = str(e)
+
+        if self.latest_result is not None:
+
+            image = draw_prediction(
+                image,
+                self.latest_result
+            )
 
         return av.VideoFrame.from_ndarray(
-            display,
+            image,
             format="bgr24"
         )
 
@@ -206,43 +222,76 @@ class FaceAntiSpoofProcessor(VideoProcessorBase):
 
 def live_detection(model):
 
-    st.subheader("Live Detection")
-
-    st.caption(
-        "Allow browser camera access to start face anti-spoofing detection."
+    col_video, col_prediction = st.columns(
+        [1, 1],
+        gap="large"
     )
 
-    ctx = webrtc_streamer(
-        key="face-anti-spoofing",
-        video_processor_factory=lambda: FaceAntiSpoofProcessor(model),
-        media_stream_constraints={
-            "video": True,
-            "audio": False
-        },
-        rtc_configuration={
-            "iceServers": [
-                {"urls": ["stun:stun.l.google.com:19302"]}
-            ]
-        },
-        async_processing=True
-    )
+    # ================================================
+    # LEFT: CAMERA
+    # ================================================
 
-    @st.fragment(run_every=0.5)
-    def prediction_panel():
+    with col_video:
 
-        processor = ctx.video_processor
+        st.subheader("Live Camera")
 
-        if processor is not None and processor.latest_result is not None:
+        ctx = webrtc_streamer(
+            key="face-anti-spoofing",
 
-            show_prediction(processor.latest_result)
+            video_processor_factory=lambda: FaceAntiSpoofProcessor(
+                model
+            ),
 
-        elif ctx.state.playing:
-            st.info("Waiting for face detection...")
+            media_stream_constraints={
+                "video": {
+                    "width": {"ideal": 640},
+                    "height": {"ideal": 480},
+                    "frameRate": {"ideal": 15, "max": 20}
+                },
+                "audio": False
+            },
 
-        else:
-            st.info("Click START to activate your camera.")
+            rtc_configuration={
+                "iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]
+            },
 
-    prediction_panel()
+            async_processing=True
+        )
+
+    # ================================================
+    # RIGHT: PREDICTION
+    # ================================================
+
+    with col_prediction:
+
+        st.subheader("Prediction Result")
+
+        @st.fragment(run_every=0.5)
+        def prediction_panel():
+
+            processor = ctx.video_processor
+
+            if processor is None:
+
+                st.info("Click START to activate your camera.")
+
+            elif processor.latest_error is not None:
+
+                st.error(
+                    f"Inference error: {processor.latest_error}"
+                )
+
+            elif processor.latest_result is not None:
+
+                show_prediction(
+                    processor.latest_result
+                )
+
+            else:
+
+                st.info("Waiting for face detection...")
+
+        prediction_panel()
 
 
 # =====================================================

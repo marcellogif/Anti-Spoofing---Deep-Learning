@@ -16,7 +16,7 @@ from torchvision import models
 # ==========================================
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "..", "checkpoints", "EfficientNetB0_S1_v2_best.pth")
+MODEL_PATH = os.path.join(BASE_DIR, "models", "EfficientNetB0_S1_v2_best.pth")
 
 CLASS_NAMES = ["REAL", "PRINT SPOOF", "DIGITAL SCREEN SPOOF"]   # urutan = label training (0, 1, 2)
 

@@ -14,7 +14,7 @@ from torchvision import models, transforms
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "..", "checkpoints", "ResNet18_best.pth")
+MODEL_PATH = os.path.join(BASE_DIR, "models", "ResNet18_best.pth")
 
 CLASS_NAMES = [
     "REAL",

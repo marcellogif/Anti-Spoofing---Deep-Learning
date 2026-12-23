@@ -16,7 +16,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 CHECKPOINT_PATH = (
     BASE_DIR
-    / "checkpoints"
+    / "models"
     / "EfficientNetB0_lr0.0001_best.pth"
 )
 

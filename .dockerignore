@@ -1,0 +1,36 @@
+# Version control & tooling
+.git
+.gitignore
+.gitignore.backup
+.github
+.devcontainer
+.opencode
+.freebuff
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+.ipynb_checkpoints
+
+# Secrets (injected at runtime through environment variables)
+.env
+.streamlit/secrets.toml
+
+# Notebooks, training checkpoints, datasets & experiment artifacts
+*.ipynb
+checkpoints
+raw
+data
+results
+*.zip
+
+# Only the checkpoint used by app.py is needed in the image
+models/*
+!models/EfficientNetB0_lr0.0001_best.pth
+
+# Docker files are not needed inside the image
+Dockerfile
+docker-compose.yml
+.dockerignore
+.env.example

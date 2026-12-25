@@ -1,0 +1,25 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: face-anti-spoofing:latest
+    container_name: face-anti-spoofing
+    init: true
+    ports:
+      - "${APP_PORT:-8501}:8501"
+    environment:
+      # Automatically read from .env in the project root (or host environment).
+      # Needed only for Live Detection (WebRTC TURN).
+      METERED_TURN_USERNAME: ${METERED_TURN_USERNAME:-}
+      METERED_TURN_CREDENTIAL: ${METERED_TURN_CREDENTIAL:-}
+    # Optional: use local weights without rebuilding the image
+    # volumes:
+    #   - ./models:/app/models:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8501/_stcore/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3

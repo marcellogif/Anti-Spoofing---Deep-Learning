@@ -421,6 +421,38 @@ python realtime\anti_spoof_resnet.py
 | 📈 **Results** | Metrics tables/charts, per-class reports, live efficiency benchmark (parameters, MB, ms, FPS) |
 | 🎥 **Live Demo** | Real-time webcam or uploaded-image inference with bounding box, label, confidence and access decision |
 
+### 7.7 Docker deployment
+
+The app ships with a `Dockerfile` (CPU-only PyTorch, Python 3.11) and
+`docker-compose.yml`.
+
+```bash
+# 1. Create the env file and fill in Metered TURN credentials
+cp .env.example .env
+
+# 2. Build and start in the background
+docker compose up -d --build
+
+# 3. Open http://localhost:8501  (logs: docker compose logs -f)
+#    Stop with: docker compose down
+```
+
+Notes:
+
+- Only `models/EfficientNetB0_lr0.0001_best.pth` (the checkpoint used by
+  `app.py`) is copied into the image to keep it small. Uncomment the `volumes`
+  entry in `docker-compose.yml` to mount the whole `models/` folder instead.
+- TURN credentials (`METERED_TURN_USERNAME`, `METERED_TURN_CREDENTIAL`) are read
+  from environment variables (`.env` / hosting dashboard) with a fallback to
+  `.streamlit/secrets.toml`. They are only required for **Live Detection**.
+- Change the published host port with `APP_PORT=8080` in `.env`.
+- Browsers only allow camera access on `localhost` or **HTTPS**. When deploying
+  to a VPS, put the container behind an HTTPS reverse proxy (e.g. Caddy/Nginx +
+  Let's Encrypt) or a tunnel (e.g. Cloudflare Tunnel). WebRTC media is relayed
+  through Metered TURN over TCP/TLS 443, so no extra UDP ports need to be
+  exposed.
+- `PORT` environment variable is honoured if your hosting platform injects one.
+
 ---
 
 ## 8. Deployment & User Testing Plan

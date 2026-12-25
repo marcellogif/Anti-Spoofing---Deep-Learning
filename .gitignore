@@ -16,6 +16,7 @@ env/
 
 # Streamlit / local state
 .streamlit/secrets.toml
+.env
 
 # Trained weights (download them from Colab, see checkpoints/README.md)
 checkpoints/*.pth
